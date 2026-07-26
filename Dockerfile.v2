@@ -11,9 +11,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 RUN pip install --no-cache-dir nodriver camoufox
-# Pre-download camoufox browser
-RUN python3 -c "from camoufox.sync_api import Camoufox; print('camoufox browser downloaded')" || echo "camoufox download attempted"
+
+# Pre-download camoufox's patched Firefox binary at build time (not runtime).
+# The previous `from camoufox.sync_api import Camoufox` line does not
+# actually trigger the browser fetch — this is the real fetch command.
+RUN python3 -m camoufox fetch || echo "camoufox fetch failed, will retry at runtime"
+
 ENV CHROME_PATH=/usr/bin/chromium
+ENV PYTHONUNBUFFERED=1
+
+# Railway assigns its own port via $PORT at runtime and routes to it —
+# a hardcoded port here would break domain/networking on Railway.
+ENV PORT=8878
 EXPOSE 8878
+
 COPY solver-server-v2.py /app/solver-server-v2.py
-CMD python3 /app/solver-server-v2.py --api-key $SOLVER_API_KEY --port 8878 --max-sessions 1
+WORKDIR /app
+
+CMD ["sh", "-c", "python3 solver-server-v2.py --api-key ${SOLVER_API_KEY} --port ${PORT} --max-sessions 1"]
