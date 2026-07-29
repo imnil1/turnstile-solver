@@ -390,7 +390,32 @@ class TurnstileSolverV2:
                     '!!document.querySelector("iframe[src*=challenges.cloudflare.com]")'
                 )
                 if has_iframe:
-                    log.info(f"[nodriver] Turnstile iframe found (attempt {attempt+1}), auto-solve should work")
+                    log.info(f"[nodriver] Turnstile iframe found (attempt {attempt+1}), attempting click...")
+                    # Passive presence alone never solves a managed/interactive
+                    # challenge — the checkbox lives inside the iframe's own
+                    # (cross-origin) document, so we can't reach in and click
+                    # it directly. Instead, locate the iframe element in the
+                    # top document, get its on-page bounding box, and dispatch
+                    # a real CDP mouse click at a fixed offset into that box
+                    # (the checkbox sits near the left edge, vertically
+                    # centered) — same approach as the camoufox path below.
+                    try:
+                        iframe_el = await page.select(
+                            "iframe[src*=challenges.cloudflare.com]", timeout=2
+                        )
+                        if iframe_el:
+                            pos = await iframe_el.get_position()
+                            if pos:
+                                click_x = pos.left + 28
+                                click_y = pos.top + (pos.height / 2)
+                                await page.mouse_click(click_x, click_y)
+                                log.info(
+                                    f"[nodriver] Clicked checkbox area at ({click_x:.0f}, {click_y:.0f})"
+                                )
+                            else:
+                                log.debug("[nodriver] Could not get iframe position, skipping click")
+                    except Exception as click_err:
+                        log.debug(f"[nodriver] Click attempt failed: {click_err}")
                 else:
                     has_widget = await page.evaluate(
                         '!!document.querySelector(".cf-turnstile, [data-sitekey]")'
