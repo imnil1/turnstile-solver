@@ -256,11 +256,20 @@ class TurnstileSolverV2:
                 task.status = "processing"
                 log.info(f"Worker {worker_id}: solving {task.task_id} method={task.method}")
 
-                result = await self._solve_with_nodriver(task)
+                # camoufox (with playwright-captcha's ClickSolver) is now the
+                # primary engine — it correctly pierces the closed shadow root
+                # to click the real checkbox element, unlike nodriver's
+                # coordinate-guess approach. Only one browser engine runs per
+                # task to stay within the container's RAM limit.
+                result = await self._solve_with_camoufox(task)
 
-                if not result:
-                    log.info(f"Worker {worker_id}: nodriver failed, trying camoufox...")
-                    result = await self._solve_with_camoufox(task)
+                # nodriver fallback disabled for the same RAM reason — running
+                # a second full browser engine (Chromium) after Firefox risks
+                # exceeding the container limit. Re-enable only if camoufox's
+                # success rate turns out insufficient on its own.
+                # if not result:
+                #     log.info(f"Worker {worker_id}: camoufox failed, trying nodriver...")
+                #     result = await self._solve_with_nodriver(task)
 
                 if not result and self.captchaai_key:
                     log.info(f"Worker {worker_id}: local engines failed, trying CaptchaAI fallback...")
@@ -444,21 +453,30 @@ class TurnstileSolverV2:
     # ─── camoufox solver (hardened Firefox) ───
 
     async def _solve_with_camoufox(self, task: TurnstileTask) -> bool:
-        """Solve using camoufox (hardened Firefox-based browser)."""
+        """Solve using camoufox (hardened Firefox-based browser) + playwright-captcha's
+        ClickSolver, which correctly locates the real checkbox element inside the
+        closed shadow root (via Playwright's evaluate_handle, which can see shadow
+        roots regardless of open/closed) and dispatches a real element.click() on it —
+        rather than guessing a pixel offset into the iframe's outer bounding box."""
         try:
-            from camoufox.sync_api import Camoufox as SyncCamoufox
             from camoufox.async_api import AsyncCamoufox
-        except ImportError:
-            log.warning("camoufox not available, skipping")
+            from playwright_captcha import CaptchaType, ClickSolver, FrameworkType
+            from playwright_captcha.utils.camoufox_add_init_script.add_init_script import get_addon_path
+        except ImportError as e:
+            log.warning(f"camoufox/playwright-captcha not available, skipping: {e}")
             return False
 
         try:
             log.info(f"[camoufox] Launching hardened Firefox for {task.pageurl}")
 
-            async with AsyncCamoufox(headless=True) as browser:
+            addon_path = get_addon_path()
+            async with AsyncCamoufox(
+                headless=True,
+                main_world_eval=True,
+                addons=[addon_path],
+            ) as browser:
                 page = await browser.new_page()
 
-                # Navigate
                 try:
                     await page.goto(task.pageurl, wait_until='domcontentloaded', timeout=30000)
                 except Exception as e:
@@ -467,34 +485,20 @@ class TurnstileSolverV2:
                 log.info(f"[camoufox] Page loaded")
                 await asyncio.sleep(3)
 
-                # Wait for Turnstile to auto-solve (camoufox is stealthy enough)
-                token = await self._wait_for_turnstile_camoufox(page, task)
-
-                if token:
-                    task.token = token
-                    try:
-                        task.html = await page.content()
-                    except:
-                        pass
-                    return True
-                else:
-                    task.error = "camoufox: Turnstile token not obtained"
+                try:
+                    async with ClickSolver(framework=FrameworkType.CAMOUFOX, page=page) as solver:
+                        await solver.solve_captcha(
+                            captcha_container=page,
+                            captcha_type=CaptchaType.CLOUDFLARE_TURNSTILE,
+                        )
+                    log.info("[camoufox] ClickSolver reported success")
+                except Exception as e:
+                    log.warning(f"[camoufox] ClickSolver did not solve: {e}")
+                    task.error = f"camoufox ClickSolver: {e}"
                     return False
 
-        except Exception as e:
-            log.error(f"[camoufox] Error: {e}")
-            task.error = f"camoufox error: {e}"
-            return False
-
-    async def _wait_for_turnstile_camoufox(self, page, task: TurnstileTask) -> Optional[str]:
-        """Wait for Turnstile on a camoufox page (uses Playwright API)."""
-        from playwright.async_api import Page
-
-        for attempt in range(30):
-            await asyncio.sleep(2)
-
-            try:
-                # Extract token
+                # ClickSolver clicks and verifies Cloudflare's own success element,
+                # but we still need the actual token value for the voter to use.
                 token = await page.evaluate("""
                     () => {
                         const inputs = document.querySelectorAll('input[name="cf-turnstile-response"]');
@@ -507,55 +511,26 @@ class TurnstileSolverV2:
                                 if (resp && resp.length > 10) return resp;
                             } catch(e) {}
                         }
-                        const widgets = document.querySelectorAll('[data-sitekey]');
-                        for (const w of widgets) {
-                            if (w.dataset.response && w.dataset.response.length > 10) return w.dataset.response;
-                        }
                         return null;
                     }
                 """)
 
-                if token and len(token) > 10:
-                    log.info(f"[camoufox] Token found on attempt {attempt+1}: {token[:60]}...")
-                    return token
-
-                # Try clicking iframe if present
-                iframe = await page.query_selector('iframe[src*="challenges.cloudflare.com"]')
-                if iframe:
-                    log.info(f"[camoufox] Turnstile iframe found, clicking (attempt {attempt+1})")
+                if token:
+                    task.token = token
                     try:
-                        box = await iframe.bounding_box()
-                        if box:
-                            await page.mouse.click(box['x'] + 28, box['y'] + box['height'] / 2)
-                            log.info("[camoufox] Clicked checkbox area")
+                        task.html = await page.content()
                     except:
                         pass
-                    # Wait for token after click
-                    for w in range(15):
-                        await asyncio.sleep(2)
-                        token = await page.evaluate("""
-                            () => {
-                                const inputs = document.querySelectorAll('input[name="cf-turnstile-response"]');
-                                for (const input of inputs) {
-                                    if (input.value && input.value.length > 10) return input.value;
-                                }
-                                return null;
-                            }
-                        """)
-                        if token and len(token) > 10:
-                            return token
-                    return None
+                    log.info(f"[camoufox] Token retrieved: {token[:60]}...")
+                    return True
+                else:
+                    task.error = "camoufox: ClickSolver succeeded but token not found"
+                    return False
 
-                # Check JS challenge
-                title = await page.title()
-                if 'just a moment' in title.lower():
-                    log.info("[camoufox] JS challenge detected, waiting...")
-                    await asyncio.sleep(5)
-
-            except Exception as e:
-                log.debug(f"[camoufox] Attempt {attempt+1} error: {e}")
-
-        return None
+        except Exception as e:
+            log.error(f"[camoufox] Error: {e}")
+            task.error = f"camoufox error: {e}"
+            return False
 
     # ─── CaptchaAI solver (cloud, 2captcha-compatible API) ───
 
